@@ -14,16 +14,24 @@ from datetime import datetime
 from dreaming.models import BChunk, ChunkType
 
 
-# Universal chunking prompt (works across languages)
+# Universal chunking prompt (works across languages).
+# The model never copies the text: it numbers nothing and returns only line ranges, and the code cuts
+# the original lines itself. Asking for "content: <original text>" made the reply as long as the input
+# and, once it ran past a few thousand characters, unparseable (a raw control character or an unescaped
+# quote part-way through; found 2026-11-11 on a 24k-character input, 46 chunks, valid JSON for only the
+# first third).
 CHUNKING_PROMPT = """You are a semantic analysis expert. Analyze the following conversation and break it into meaningful semantic chunks.
+
+Each line below starts with its line number in square brackets. Refer to lines ONLY by those numbers.
 
 CONVERSATION:
 {conversation_text}
 
 INSTRUCTIONS:
 1. Identify natural semantic boundaries (topic shifts, speaker turns, logical breaks)
-2. Each chunk should be 100-800 tokens
-3. Extract metadata for each chunk:
+2. Each chunk is a range of consecutive lines, roughly 100-800 tokens
+3. Ranges must be in order, must not overlap, and must cover the conversation from the first line to the last
+4. Extract metadata for each chunk:
    - labels: List of topic tags (e.g., ["technical", "architecture", "billing"])
    - speaker: Who is speaking (user/assistant/system)
    - entities: Named entities mentioned (people, products, concepts, tools, organizations) — extract ALL named entities
@@ -31,8 +39,8 @@ INSTRUCTIONS:
    - key_facts: List of specific factual statements found in this chunk — one per entry (e.g., "Alice moved to Paris in 2020", "Bob is married with two children")
 
 IMPORTANT:
-- Preserve the ORIGINAL language of each chunk (do not translate)
-- Multi-lingual conversations: Keep each language as-is
+- Do NOT copy the conversation text into your answer; give line numbers only
+- Write labels, summary and key_facts in the language of the chunk (do not translate)
 - Detect language per chunk: "zh", "en", "ja", etc.
 - Extract as many entities as possible — do not omit named concepts
 - Extract key_facts even if the chunk is short — every factual statement counts
@@ -41,7 +49,8 @@ OUTPUT FORMAT (JSON):
 {{
   "chunks": [
     {{
-      "content": "<original text, unchanged>",
+      "start_line": <first line number of the chunk>,
+      "end_line": <last line number of the chunk>,
       "language": "<detected language code>",
       "labels": ["<tag1>", "<tag2>"],
       "speaker": "<user|assistant|system>",
@@ -53,6 +62,52 @@ OUTPUT FORMAT (JSON):
 }}
 
 Return ONLY valid JSON, no additional text."""
+
+
+def number_lines(text: str) -> List[str]:
+    """The conversation's lines, in order. Line n of the prompt is element n-1 of this list."""
+    return text.split("\n")
+
+
+def numbered_text(lines: List[str]) -> str:
+    return "\n".join(f"[{n}] {line}" for n, line in enumerate(lines, 1))
+
+
+def resolve_line_ranges(chunks: List[Dict[str, Any]], lines: List[str]) -> List[Dict[str, Any]]:
+    """Replace each chunk's start_line/end_line with the original text of those lines.
+
+    A chunk that already carries "content" and no range (the older reply shape) is kept as is. A range
+    that is missing, not a whole number, outside the text, backwards, or overlapping the previous chunk
+    raises ValueError naming the chunk: guessing a range would store text the model never chose.
+    Lines no chunk covers are not stored; the count is returned in the first chunk's "_uncovered_lines"
+    only for logging by the caller."""
+    resolved: List[Dict[str, Any]] = []
+    previous_end = 0
+    problems: List[str] = []
+    for i, chunk in enumerate(chunks):
+        if not isinstance(chunk, dict):
+            continue
+        if "start_line" not in chunk and "end_line" not in chunk:
+            if isinstance(chunk.get("content"), str) and chunk["content"].strip():
+                resolved.append(chunk)
+                continue
+            problems.append(f"chunk {i}: no line range and no content")
+            continue
+        start, end = chunk.get("start_line"), chunk.get("end_line")
+        if isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int) or not isinstance(end, int):
+            problems.append(f"chunk {i}: start_line/end_line must be whole numbers, got {start!r}/{end!r}")
+        elif not (1 <= start <= end <= len(lines)):
+            problems.append(f"chunk {i}: lines {start}-{end} are outside 1-{len(lines)}")
+        elif start <= previous_end:
+            problems.append(f"chunk {i}: lines {start}-{end} overlap the previous chunk (ends at {previous_end})")
+        else:
+            previous_end = end
+            resolved.append({**{k: v for k, v in chunk.items() if k not in ("start_line", "end_line")},
+                             "content": "\n".join(lines[start - 1:end]), "line_range": (start, end)})
+    if problems:
+        raise ValueError("chunking reply has invalid line ranges: " + "; ".join(problems[:5])
+                         + (f" (+{len(problems) - 5} more)" if len(problems) > 5 else ""))
+    return resolved
 
 
 class ConversationChunker:
@@ -100,9 +155,15 @@ class ConversationChunker:
         """
         self._log(f"Chunking conversation {conversation_id} ({len(conversation_text)} chars)")
 
-        prompt = CHUNKING_PROMPT.format(conversation_text=conversation_text)
+        lines = number_lines(conversation_text)
+        prompt = CHUNKING_PROMPT.format(conversation_text=numbered_text(lines))
         response = self.llm.generate_response(query=prompt, context=None)
         chunks_data = self._parse_llm_response(response)
+        resolved = resolve_line_ranges(chunks_data.get("chunks", []), lines)
+        covered = sum(c["line_range"][1] - c["line_range"][0] + 1 for c in resolved if "line_range" in c)
+        if covered < len(lines):
+            self._log(f"{len(lines) - covered} of {len(lines)} lines were not placed in any chunk", "warning")
+        chunks_data = {"chunks": resolved}
 
         b_chunks = self._create_b_chunks(
             parent_id=conversation_id,
@@ -242,7 +303,8 @@ Return ONLY valid JSON:
 {{
   "chunks": [
     {{
-      "content": "...",
+      "start_line": 1,
+      "end_line": 1,
       "language": "...",
       "labels": [...],
       "speaker": "...",
