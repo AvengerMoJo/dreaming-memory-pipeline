@@ -64,6 +64,23 @@ OUTPUT FORMAT (JSON):
 Return ONLY valid JSON, no additional text."""
 
 
+# JSON schema of the reply, for connections that can constrain their output to it.
+CHUNK_SCHEMA = {
+    "type": "object",
+    "properties": {"chunks": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
+            "language": {"type": "string"}, "labels": {"type": "array", "items": {"type": "string"}},
+            "speaker": {"type": "string"}, "entities": {"type": "array", "items": {"type": "string"}},
+            "summary": {"type": "string"}, "key_facts": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["start_line", "end_line", "labels", "speaker", "entities", "summary", "key_facts"],
+    }}},
+    "required": ["chunks"],
+}
+
+
 def number_lines(text: str) -> List[str]:
     """The conversation's lines, in order. Line n of the prompt is element n-1 of this list."""
     return text.split("\n")
@@ -157,7 +174,11 @@ class ConversationChunker:
 
         lines = number_lines(conversation_text)
         prompt = CHUNKING_PROMPT.format(conversation_text=numbered_text(lines))
-        response = self.llm.generate_response(query=prompt, context=None)
+        if getattr(self.llm, "accepts_call_profile", False):
+            response = self.llm.generate_response(query=prompt, context=None,
+                                                  task_class="memory.dreaming.chunk", schema=CHUNK_SCHEMA)
+        else:
+            response = self.llm.generate_response(query=prompt, context=None)
         chunks_data = self._parse_llm_response(response)
         resolved = resolve_line_ranges(chunks_data.get("chunks", []), lines)
         covered = sum(c["line_range"][1] - c["line_range"][0] + 1 for c in resolved if "line_range" in c)
