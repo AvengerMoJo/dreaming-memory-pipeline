@@ -5,10 +5,20 @@ Local filesystem storage backend for mojo_memory.
 from __future__ import annotations
 
 import json
+import os
+import threading
 from pathlib import Path
 from typing import Any, Dict, List
 
 from mojo_memory.storage.base import StorageBackend
+
+_LOCKS: Dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(str(path), threading.Lock())
 
 
 class LocalFileStorageBackend(StorageBackend):
@@ -32,10 +42,19 @@ class LocalFileStorageBackend(StorageBackend):
     def write_json(self, key: str, data: Any) -> None:
         path = self._resolve(key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        tmp.replace(path)
+        # Writers can run in several threads at once (dreaming indexes clusters
+        # off the event loop). One shared "<name>.tmp" made the second writer's
+        # rename fail with ENOENT ("Multi-model storage failed, falling back"),
+        # so each write gets its own temp file and writes to one path are serialized.
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        with _lock_for(path):
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                tmp.replace(path)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
 
     def exists(self, key: str) -> bool:
         return self._resolve(key).exists()
